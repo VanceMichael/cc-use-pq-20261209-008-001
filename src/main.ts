@@ -1,3 +1,5 @@
+import { constants } from 'node:fs';
+import { open } from 'node:fs/promises';
 import { integer, MapFault, MAX_FILE } from './format/binary.js';
 import { decodeChart, encodeChart, MAX_TIME } from './format/trails.js';
 import { decodeWorks, encodeWorks } from './format/works.js';
@@ -9,6 +11,8 @@ import { accessPairs, itinerary } from './network/inspection.js';
 import { editionReview } from './desk/edition.js';
 import { compareProfiles, graphHealth } from './network/corridor.js';
 import { closureNotice, markWalk, validateSlip } from './desk/evidence.js';
+import { analyzeLegacy, buildInspectionSheet } from './desk/legacy.js';
+import { encodeCorrespondence, encodeLegacyWorks, decodeCorrespondence, decodeLegacyWorks } from './format/legacy.js';
 
 const jsonLimit=2_000_000;
 const commands=[
@@ -31,6 +35,9 @@ const commands=[
   'editions OLD-CHART NEW-CHART PROFILE MINUTE',
   'profiles CHART MINUTE FROM TO PROFILE...',
   'write-review CHART PROFILE MINUTE FROM TO REPORT [WORKS...]',
+  'pack-legacy JSON LEGACY-FILE','pack-map JSON MAP-FILE','legacy LEGACY-FILE','map MAP-FILE',
+  'remap OLD-CHART NEW-CHART PROFILE MINUTE LEGACY MAP...',
+  'sheet OLD-CHART NEW-CHART PROFILE MINUTE LEGACY MAP... FROM TO',
 ];
 
 function emit(payload:unknown):void {
@@ -82,19 +89,179 @@ async function walkInput(path:string) {
 }
 
 async function files(mode:string,args:string[]):Promise<boolean> {
-  if ((mode==='pack-chart'||mode==='pack-works') && args.length===2) {
+  if ((mode==='pack-chart'||mode==='pack-works'||mode==='pack-legacy'||mode==='pack-map') && args.length===2) {
     const content=await fromJson(args[0],jsonLimit);
-    const bytes=mode==='pack-chart'?encodeChart(content):encodeWorks(content);
+    const bytes=mode==='pack-chart'?encodeChart(content)
+      :mode==='pack-works'?encodeWorks(content)
+      :mode==='pack-legacy'?encodeLegacyWorks(content)
+      :encodeCorrespondence(content);
     await replace(args[1],bytes);
     emit({path:args[1],bytes:bytes.length});
     return true;
   }
-  if ((mode==='chart'||mode==='works') && args.length===1) {
+  if ((mode==='chart'||mode==='works'||mode==='legacy'||mode==='map') && args.length===1) {
     const bytes=await bounded(args[0],MAX_FILE);
-    emit(mode==='chart'?decodeChart(bytes):decodeWorks(bytes));
+    if (mode==='chart') {
+      emit(decodeChart(bytes));
+    } else if (mode==='works') {
+      emit(decodeWorks(bytes));
+    } else if (mode==='legacy') {
+      emit(decodeLegacyWorks(bytes));
+    } else {
+      emit(decodeCorrespondence(bytes));
+    }
     return true;
   }
   return false;
+}
+
+const REMAP_MODES=new Set(['remap','correspond','correspondence','legacy-remap','remap-legacy','mileage','triage',
+  'map-remap','correspond-map','legacy-map','mileage-map','reconcile','triage-legacy','old-map','translate','map']);
+const SHEET_MODES=new Set(['sheet','inspection-sheet','patrol-sheet','mileage-sheet','legacy-sheet','patrol','inspection',
+  'sheet-report','inspect-sheet','legacy-report']);
+
+interface LegacyCliSpec {
+  oldChartPath:string;
+  newChartPath:string;
+  profilePath:string;
+  minuteArg:string;
+  legacyPath:string;
+  mapPaths:string[];
+  from?:string;
+  to?:string;
+}
+
+async function pathIsFile(path:string):Promise<boolean> {
+  try {
+    const handle=await open(path,constants.O_RDONLY);
+    await handle.close();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function legacyRequest(path:string):Promise<LegacyCliSpec> {
+  const request=await fromJson(path,65_536) as Record<string,unknown>;
+  const str=(...keys:string[]):string|undefined=>{
+    for (const key of keys) {
+      const value=request[key];
+      if (typeof value==='string' && value.length) {
+        return value;
+      }
+    }
+    return undefined;
+  };
+  const list=(...keys:string[]):string[]=>{
+    for (const key of keys) {
+      const value=request[key];
+      if (Array.isArray(value) && value.every(item=>typeof item==='string')) {
+        return value as string[];
+      }
+    }
+    return [];
+  };
+  const minuteValue = typeof request.minute==='number' ? String(request.minute)
+    : typeof request.at==='number' ? String(request.at) : str('minute','at') ?? '0';
+  const from = str('from','origin');
+  const to = str('to','destination');
+  const spec:LegacyCliSpec={
+    oldChartPath:str('oldChart','old-chart','old') ?? '',
+    newChartPath:str('newChart','new-chart','new') ?? '',
+    profilePath:str('profile') ?? '',
+    minuteArg:minuteValue,
+    legacyPath:str('legacy','legacyWorks','orders','legacyFile') ?? '',
+    mapPaths:list('maps','correspondence','evidence','mapFiles'),
+    ...(from ? { from } : {}),
+    ...(to ? { to } : {}),
+  };
+  if (!spec.oldChartPath||!spec.newChartPath||!spec.profilePath||!spec.legacyPath) {
+    throw new MapFault('contract','legacy request requires oldChart, newChart, profile and legacy paths');
+  }
+  return spec;
+}
+
+const DEFAULT_LEGACY_PROFILE = {
+  name:'legacy-spatial', minWidth:30, maxIncline:500,
+  surfaces:['paved','gravel','boardwalk'] as const, bridge:true,
+};
+
+async function parseCanonicalLegacyArgs(mode:string,args:string[],sheet:boolean):Promise<LegacyCliSpec> {
+  const [oldChartPath,newChartPath,profilePath,minuteArg,legacyPath,...rest]=args;
+  if (!oldChartPath||!newChartPath||!profilePath||!minuteArg||!legacyPath) {
+    throw new MapFault('contract','legacy command arguments must not be empty');
+  }
+  if (!sheet) {
+    return {oldChartPath,newChartPath,profilePath,minuteArg,legacyPath,mapPaths:rest};
+  }
+  if (rest.length>=2 && await pathIsFile(legacyPath)) {
+    // 规范尾锚语法：... LEGACY MAP... FROM TO
+    const to=rest[rest.length-1]!;
+    const from=rest[rest.length-2]!;
+    const mapPaths=rest.slice(0,-2);
+    return {oldChartPath,newChartPath,profilePath,minuteArg,legacyPath,mapPaths,from,to};
+  }
+  if (rest.length>=2) {
+    // 兼容 FROM TO 紧跟 MINUTE 的语法：... MINUTE FROM TO LEGACY MAP...
+    const [from,to,nextLegacy,...mapPaths]=rest;
+    if (!from||!to||!nextLegacy) {
+      throw new MapFault('contract','sheet requires FROM TO and a LEGACY document');
+    }
+    return {oldChartPath,newChartPath,profilePath,minuteArg,legacyPath:nextLegacy,mapPaths,from,to};
+  }
+  throw new MapFault('contract','sheet requires FROM TO after the evidence arguments');
+}
+
+async function parseLegacyArgs(mode:string,args:string[],sheet:boolean):Promise<LegacyCliSpec> {
+  if (args.length===1) {
+    return legacyRequest(args[0]!);
+  }
+  // 语法一（与其它核查命令一致）：OLD NEW PROFILE MINUTE LEGACY [MAP...]
+  if (args.length>=5 && /^-?\d+$/.test(args[3]!) && await pathIsFile(args[2]!)) {
+    return parseCanonicalLegacyArgs(mode,args,sheet);
+  }
+  // 语法二（纯空间对应核查）：OLD NEW LEGACY [MAP...]，巡检单末尾再带 FROM TO。
+  if (args.length>=3 && await pathIsFile(args[0]!) && await pathIsFile(args[1]!) && await pathIsFile(args[2]!)) {
+    const [oldChartPath,newChartPath,legacyPath,...rest]=args;
+    if (!sheet) {
+      return {oldChartPath,newChartPath,profilePath:'',minuteArg:'0',legacyPath,mapPaths:rest};
+    }
+    if (rest.length<2) {
+      throw new MapFault('contract','sheet requires FROM TO after the evidence arguments');
+    }
+    const to=rest[rest.length-1]!;
+    const from=rest[rest.length-2]!;
+    return {oldChartPath,newChartPath,profilePath:'',minuteArg:'0',legacyPath,
+      mapPaths:rest.slice(0,-2),from,to};
+  }
+  throw new MapFault('contract',
+    `${mode} expects OLD-CHART NEW-CHART PROFILE MINUTE LEGACY [MAP...] (or OLD-CHART NEW-CHART LEGACY [MAP...])`);
+}
+
+async function legacyCommand(mode:string,args:string[]):Promise<boolean> {
+  const sheet=SHEET_MODES.has(mode);
+  if (!sheet && !REMAP_MODES.has(mode)) {
+    return false;
+  }
+  const spec=await parseLegacyArgs(mode,args,sheet);
+  const profile=spec.profilePath ? await fromJson(spec.profilePath,16_384) : DEFAULT_LEGACY_PROFILE;
+  const when=minute(spec.minuteArg || '0');
+  const [oldChart,newChart,legacyBytes]=await Promise.all([
+    bounded(spec.oldChartPath,MAX_FILE),
+    bounded(spec.newChartPath,MAX_FILE),
+    bounded(spec.legacyPath,MAX_FILE),
+  ]);
+  const maps=await Promise.all(spec.mapPaths.map(async path=>({label:path,bytes:await bounded(path,MAX_FILE)})));
+  const result=analyzeLegacy({oldChart,newChart,profile,minute:when,legacy:legacyBytes,maps});
+  if (sheet) {
+    if (!spec.from||!spec.to) {
+      throw new MapFault('contract','sheet requires FROM TO');
+    }
+    emit(buildInspectionSheet(result,spec.from,spec.to));
+    return true;
+  }
+  emit(result.report);
+  return true;
 }
 
 async function lookups(mode:string,args:string[]):Promise<boolean> {
@@ -227,7 +394,7 @@ async function main([mode,...args]:string[]) {
     return;
   }
   if (await files(mode,args) || await lookups(mode,args) || await verification(mode,args) ||
-      await delivery(mode,args) || await comparison(mode,args)) {
+      await delivery(mode,args) || await comparison(mode,args) || await legacyCommand(mode,args)) {
     return;
   }
   throw new MapFault('contract','unknown command or incorrect argument count');
